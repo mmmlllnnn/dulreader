@@ -264,6 +264,14 @@ body.focus-mode .focus-pill { display: inline-flex; }
 .md-doc mjx-container[display="true"] { overflow-x: auto; overflow-y: hidden; max-width: 100%; }
 .md-doc strong { font-weight: 600; }
 
+.md-editor textarea {
+  display: block; width: 100%; min-height: 6em; max-height: 55vh; resize: vertical;
+  font: 14px/1.65 var(--font-mono); color: var(--ink); background: var(--panel-elev);
+  padding: 10px; border: 1px solid var(--accent); border-radius: 6px; outline-color: var(--accent);
+}
+.md-editor footer { display: flex; align-items: center; gap: 6px; margin: 6px 0 12px; }
+.md-editor small { margin-right: auto; font-size: 12px; color: var(--muted); }
+
 /* entry cards */
 .entry {
   position: relative; margin: 2px -12px; padding: 10px 12px;
@@ -446,6 +454,9 @@ body.focus-mode .focus-pill { display: inline-flex; }
         <span>书架</span>
       </button>
       <button class="btn" id="btnMd" type="button" title="打开逐句精读 .md 文件"><span class="k">md</span><span class="n" id="mdName">未打开</span></button>
+      <button class="btn icon-only" id="btnDownloadMd" type="button" title="保存当前修改并下载整篇 Markdown (.md)" aria-label="下载 Markdown">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12m-5-5 5 5 5-5M4 16v4h16v-4"/></svg>
+      </button>
       <button class="btn" id="btnPdf" type="button" title="打开论文 PDF"><span class="k">pdf</span><span class="n" id="pdfName">未打开</span></button>
       <input type="file" id="fileMd" accept=".md,.markdown,.txt,text/markdown,text/plain" hidden>
       <input type="file" id="filePdf" accept=".pdf,application/pdf" hidden>
@@ -614,11 +625,17 @@ const Core = (() => {
       if (srcIdx[0] > 0) segs.push({ type: 'text', md: b.slice(0, srcIdx[0]).join('\n') });
       srcIdx.forEach((s, k) => segs.push(makeEntry(b, s, s, k + 1 < srcIdx.length ? srcIdx[k + 1] : b.length)));
     }
-    const out = [];
+    // Track source offsets before skipping blank lines or merging display blocks.
+    const out = []; let offset = 0;
     for (const s of segs) {
+      s.start = offset; s.end = offset + s.md.length;
+      offset = s.end + 1;
       if (s.type === 'text' && !s.md.trim()) continue;
-      if (s.type === 'text' && out.length && out[out.length - 1].type === 'text') out[out.length - 1].md += '\n\n' + s.md;
-      else out.push(s);
+      const prev = out[out.length - 1];
+      if (s.type === 'text' && prev?.type === 'text') {
+        prev.md += '\n\n' + s.md;
+        prev.end = s.end;
+      } else out.push(s);
     }
     return out;
   }
@@ -861,7 +878,15 @@ const SAMPLE_MD = String.raw`# 示例：Consensus of Multilayer Networks under U
       try { const db = await this.open(); return await new Promise(res => { const q = db.transaction('papers').objectStore('papers').get(id); q.onsuccess = () => res(q.result); q.onerror = () => res(undefined); }); } catch { return undefined; }
     },
     async savePaper(rec) {
-      try { const db = await this.open(); await new Promise(res => { const t = db.transaction('papers', 'readwrite'); t.objectStore('papers').put(rec); t.oncomplete = res; t.onerror = res; }); } catch {}
+      try {
+        const db = await this.open();
+        await new Promise((resolve, reject) => {
+          const t = db.transaction('papers', 'readwrite');
+          t.objectStore('papers').put(rec);
+          t.oncomplete = resolve;
+          t.onabort = reject;
+        });
+      } catch { toast('未能保存到本地书架，请在离开前复制备份修改内容', 6000); }
     },
     async deletePaper(id) {
       try { const db = await this.open(); await new Promise(res => { const t = db.transaction('papers', 'readwrite'); t.objectStore('papers').delete(id); t.oncomplete = res; t.onerror = res; }); } catch {}
@@ -941,21 +966,26 @@ const SAMPLE_MD = String.raw`# 示例：Consensus of Multilayer Networks under U
     }
   }
 
-  function openMd(text, name, { sample = false, restoreActive = true } = {}) {
+  function openMd(text, name, { sample = false, restoreActive = true, segs = Core.parseMd(text) } = {}) {
     st.mdText = text; st.mdName = name; $('mdName').textContent = name || '未打开';
     try { if (window.MathJax && MathJax.typesetClear) MathJax.typesetClear(); } catch {}
-    st.segs = Core.parseMd(text);
+    mathIO.disconnect();
+    st.segs = segs;
     st.entries = st.segs.filter(s => s.type === 'entry');
     st.cards = [];
     const frag = document.createDocumentFragment();
     if (sample) {
       const n = document.createElement('div'); n.className = 'sample-note';
-      n.innerHTML = '<b>这是内置示例。</b>点左上角 <b>Dulreader</b> 可展开目录；点右侧 PDF 句子联动精读，悬停可看到极淡下划线；卡片右上角支持手动划选绑定。拖入你自己的 PDF 与 .md 会自动归档到「书架」。';
+      n.innerHTML = '<b>这是内置示例。</b>双击正文可编辑 Markdown。点左上角 <b>Dulreader</b> 可展开目录；点右侧 PDF 句子联动精读，悬停可看到极淡下划线；卡片右上角支持手动划选绑定。拖入你自己的 PDF 与 .md 会自动归档到「书架」。';
       frag.appendChild(n);
     }
     let ei = 0;
     for (const s of st.segs) {
       const el = document.createElement(s.type === 'entry' ? 'article' : 'div');
+      el.title = '双击编辑 Markdown';
+      el.ondblclick = e => {
+        if (!e.target.closest('a, button, input, .entry-meta')) editMdBlock(el, s);
+      };
       el.innerHTML = renderMd(s.md);
       if (s.type === 'entry') {
         el.className = 'entry'; el.dataset.i = ei; el.tabIndex = -1;
@@ -1613,6 +1643,85 @@ const SAMPLE_MD = String.raw`# 示例：Consensus of Multilayer Networks under U
     activate(i, { origin: 'pdf', pt: { x: e.clientX, y: e.clientY } });
   });
 
+  /* ---------- Inline Markdown editing ---------- */
+  const editor = document.createElement('div');
+  editor.className = 'md-editor';
+  editor.innerHTML = `<textarea aria-label="编辑 Markdown" spellcheck="false"></textarea>
+    <footer><small></small><button type="button" class="btn" title="Esc">取消</button>
+    <button type="button" class="btn active" title="Ctrl / ⌘ + Enter 或 Ctrl / ⌘ + S">保存</button></footer>`;
+  const field = editor.querySelector('textarea');
+  const [cancelEdit, saveEdit] = editor.querySelectorAll('button');
+  const hasDraft = () => editor.isConnected && field.value !== field.defaultValue;
+  function leaveEditor() {
+    if (hasDraft() && !confirm('放弃尚未保存的 Markdown 修改？')) return false;
+    if (editor.isConnected) cancelEdit.click();
+    return true;
+  }
+  addEventListener('beforeunload', e => {
+    if (hasDraft()) { e.preventDefault(); e.returnValue = true; }
+  });
+  editor.onkeydown = e => {
+    e.stopPropagation();
+    if (e.isComposing) return;
+    if (e.key === 'Escape') cancelEdit.click();
+    if ((e.ctrlKey || e.metaKey) && (e.key === 'Enter' || e.key.toLowerCase() === 's')) {
+      e.preventDefault(); saveEdit.click();
+    }
+  };
+
+  function editMdBlock(el, seg) {
+    if (!leaveEditor()) return;
+    cancelBindMode();
+    const text = st.mdText.replace(/\r\n?/g, '\n');
+    const selected = getSelection().toString().trim();
+    field.value = field.defaultValue = text.slice(seg.start, seg.end);
+    editor.querySelector('small').textContent = st.isSample ? '示例修改仅本次有效' : '保存到本地书架';
+    const scroll = mdPane.scrollTop;
+    el.replaceWith(editor);
+    field.style.height = 'auto';
+    field.style.height = field.scrollHeight + 2 + 'px';
+    field.focus({ preventScroll: true });
+    const pos = selected ? field.value.indexOf(selected) : -1;
+    const caret = pos < 0 ? field.value.trimEnd().length : pos + selected.length;
+    field.setSelectionRange(caret, caret);
+    editor.scrollIntoView({ block: 'nearest' });
+    cancelEdit.onclick = () => {
+      editor.replaceWith(el);
+      cancelEdit.onclick = saveEdit.onclick = null;
+      mdPane.scrollTop = scroll;
+    };
+    saveEdit.onclick = () => {
+      if (!hasDraft()) { cancelEdit.click(); return; }
+      const next = text.slice(0, seg.start) + field.value + text.slice(seg.end);
+      if (!next.trim()) { toast('请至少保留一段 Markdown 内容'); return; }
+      const segs = Core.parseMd(next);
+      const entries = segs.filter(s => s.type === 'entry');
+      // Only the edited block can add or remove entries. Shift later PDF bindings with them.
+      const first = st.entries.filter(s => s.start < seg.start).length;
+      const delta = entries.length - st.entries.length;
+      const remap = i => {
+        if (i < first) return i;
+        if (i > first || seg.type !== 'entry') return i + delta;
+        if (!delta) return i;
+        return entries.findIndex((s, k) => k >= first && k <= first + delta && s.src === seg.src);
+      };
+      const ranges = {};
+      for (const [i, range] of Object.entries(st.manualRanges)) {
+        const k = remap(+i);
+        if (k >= 0) ranges[k] = range;
+      }
+      st.manualRanges = ranges;
+      const active = remap(st.active);
+      cancelEdit.onclick = saveEdit.onclick = null;
+      cancelBindMode();
+      clearHl();
+      openMd(next, st.mdName, { sample: st.isSample, restoreActive: false, segs });
+      if (active >= 0) activate(active, { origin: 'bind' });
+      mdPane.scrollTop = scroll;
+      persistCurrentPaper();
+    };
+  }
+
   /* ---------- MD Click ---------- */
   mdDoc.addEventListener('click', e => {
     if (e.target.closest('a')) return;
@@ -1869,6 +1978,7 @@ const SAMPLE_MD = String.raw`# 示例：Consensus of Multilayer Networks under U
   $('closeToc').onclick = () => toggleToc(false);
 
   $('btnLibrary').onclick = () => {
+    if (!leaveEditor()) return;
     closeOverlays();
     $('backdrop').hidden = false;
     $('drawerLibrary').hidden = false;
@@ -2034,6 +2144,8 @@ const SAMPLE_MD = String.raw`# 示例：Consensus of Multilayer Networks under U
     const isMd = /\.(md|markdown|txt)$/i.test(name) || /^text\//.test(f.type);
     if (!isPdf && !isMd) { toast('只支持 .pdf 和 .md 文件'); return; }
 
+    if (!leaveEditor()) return;
+
     // Transition cleanly out of sample mode without mixing user file with sample file
     if (st.isSample) {
       st.paperId = 'p_' + Date.now();
@@ -2062,6 +2174,18 @@ const SAMPLE_MD = String.raw`# 示例：Consensus of Multilayer Networks under U
     }
   }
   $('btnMd').onclick = () => $('fileMd').click();
+  $('btnDownloadMd').onclick = () => {
+    if (hasDraft()) saveEdit.click();
+    if (hasDraft()) return; // Validation failed; don't download a stale copy.
+    if (!st.mdText) { toast('请先打开 Markdown 文件'); return; }
+    const link = document.createElement('a');
+    const base = st.mdName.replace(/(?:-修改版)?\.(md|markdown|txt)$/i, '') || '精读笔记';
+    link.download = base + '-修改版.md';
+    const url = URL.createObjectURL(new Blob([st.mdText], { type: 'text/markdown;charset=utf-8' }));
+    link.href = url;
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(url), 30000);
+  };
   $('btnPdf').onclick = () => $('filePdf').click();
   $('fileMd').onchange = e => { handleFile(e.target.files[0]); e.target.value = ''; };
   $('filePdf').onchange = e => { handleFile(e.target.files[0]); e.target.value = ''; };
